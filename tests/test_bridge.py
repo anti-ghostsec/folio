@@ -2,14 +2,18 @@
 
 Run from the repository root:  python3 -m unittest discover -s tests
 """
+import contextlib
 import os
 import re
+import signal
 import stat
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -148,7 +152,7 @@ class BridgeTest(unittest.TestCase):
         f = self.w.docs.open(str(self.opened))
         r = self.cmd('stat', docs=[f['doc'], str(self.other), None, 7], paths=[str(self.other)])
         self.assertEqual(list(r), [f['doc']])
-        self.assertIsInstance(r[f['doc']], int)
+        self.assertIsInstance(r[f['doc']], str)
 
     def test_a_file_that_cannot_be_read_gets_no_token(self):
         f = self.w.docs.open(str(self.dir / 'missing.txt'))
@@ -163,6 +167,126 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(r['files'][0]['content'], 'opened\n')
         self.assertEqual(self.w.docs.path(r['files'][0]['doc']), str(self.opened))
         self.assertEqual(r['settings'], {'theme': 'ink'})
+
+    # ---- what isn't a text file ----
+
+    @contextlib.contextmanager
+    def time_limit(self, seconds):
+        """Fails the test instead of hanging the run."""
+        def stuck(*a):
+            raise TimeoutError(f'still waiting after {seconds} s')
+        old = signal.signal(signal.SIGALRM, stuck)
+        signal.alarm(seconds)
+        try:
+            yield
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'needs named pipes')
+    def test_a_named_pipe_is_refused_without_waiting(self):
+        pipe = self.dir / 'pipe'
+        os.mkfifo(pipe)
+        with self.time_limit(5):
+            f = self.w.docs.open(str(pipe))
+        self.assertEqual(f['error'], 'pipe is not a regular file')
+        self.assertNotIn('doc', f)
+
+    @unittest.skipUnless(os.path.exists('/dev/null'), 'needs /dev/null')
+    def test_a_device_is_refused(self):
+        # A device's size reads as 0, so a size limit alone never stops the
+        # read: /dev/zero would fill the memory. /dev/null shows the same
+        # refusal without that risk if this ever breaks.
+        f = self.w.docs.open('/dev/null')
+        self.assertEqual(f['error'], 'null is not a regular file')
+        self.assertNotIn('doc', f)
+
+    def test_a_folder_or_a_large_file_is_refused(self):
+        self.assertEqual(self.w.docs.open(str(self.dir))['error'], f'{self.dir.name} is a folder')
+        with self.assertRaises(folio.Refused):
+            folio.read_regular(str(self.opened), limit=3)
+
+    # ---- changes made by someone else ----
+
+    @staticmethod
+    def base(f):
+        return {'stamp': f['stamp'], 'digest': f['digest']}
+
+    def test_save_asks_before_overwriting_a_change_on_disk(self):
+        f = self.w.docs.open(str(self.opened))
+        self.opened.write_text('a colleague saved this\n')
+        r = self.cmd('save', doc=f['doc'], content='mine\n', base=self.base(f))
+        self.assertEqual(r, {'conflict': True})
+        self.assertEqual(self.opened.read_text(), 'a colleague saved this\n')
+        r = self.cmd('save', doc=f['doc'], content='mine\n', base=self.base(f), overwrite=True)
+        self.assertNotIn('error', r)
+        self.assertEqual(self.opened.read_text(), 'mine\n')
+
+    def test_a_touch_is_not_a_change(self):
+        f = self.w.docs.open(str(self.opened))
+        os.utime(self.opened, ns=(1, 1))
+        r = self.cmd('save', doc=f['doc'], content='mine\n', base=self.base(f))
+        self.assertNotIn('conflict', r)
+        self.assertEqual(self.opened.read_text(), 'mine\n')
+
+    def test_a_deleted_file_is_written_again(self):
+        f = self.w.docs.open(str(self.opened))
+        self.opened.unlink()
+        r = self.cmd('save', doc=f['doc'], content='mine\n', base=self.base(f))
+        self.assertNotIn('conflict', r)
+        self.assertEqual(self.opened.read_text(), 'mine\n')
+
+    def test_each_save_is_checked_against_the_last_one(self):
+        f = self.w.docs.open(str(self.opened))
+        first = self.cmd('save', doc=f['doc'], content='one\n', base=self.base(f))
+        second = self.cmd('save', doc=f['doc'], content='two\n', base=self.base(first))
+        self.assertNotIn('conflict', second)
+        # The baseline from before the first save is out of date now.
+        self.assertEqual(self.cmd('save', doc=f['doc'], content='three\n', base=self.base(f)), {'conflict': True})
+        self.assertEqual(self.opened.read_text(), 'two\n')
+
+    def test_an_old_time_put_back_is_still_a_change(self):
+        f = self.w.docs.open(str(self.opened))
+        before = self.opened.stat()
+        time.sleep(0.05)
+        self.opened.write_text('OPENED\n')  # the same size
+        os.utime(self.opened, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertNotEqual(self.cmd('stat', docs=[f['doc']])[f['doc']], f['stamp'])
+        self.assertEqual(self.cmd('save', doc=f['doc'], content='mine\n', base=self.base(f)), {'conflict': True})
+
+    def test_a_write_just_after_the_read_is_not_the_baseline(self):
+        real, done = folio.read_regular, []
+
+        def read_then_change(path, *a, **k):
+            result = real(path, *a, **k)
+            if not done:
+                done.append(True)
+                Path(path).write_text('changed while it opened\n')
+            return result
+
+        with mock.patch.object(folio, 'read_regular', read_then_change):
+            f = self.w.docs.open(str(self.opened))
+        self.assertEqual(f['content'], 'opened\n')
+        self.assertNotEqual(self.cmd('stat', docs=[f['doc']])[f['doc']], f['stamp'])
+
+    def test_save_reports_the_file_it_left(self):
+        f = self.w.docs.open(str(self.opened))
+        r = self.cmd('save', doc=f['doc'], content='mine\n', base=self.base(f))
+        self.assertEqual(self.cmd('stat', docs=[f['doc']])[f['doc']], r['stamp'])
+
+    def test_a_write_just_after_a_save_is_noticed(self):
+        f = self.w.docs.open(str(self.opened))
+        real = folio.write_atomic
+
+        def write_then_overwrite(path, data, mode=None):
+            real(path, data, mode)
+            Path(path).write_text('someone else\n')
+
+        with mock.patch.object(folio, 'write_atomic', write_then_overwrite):
+            r = self.cmd('save', doc=f['doc'], content='mine\n', base=self.base(f))
+        self.assertNotEqual(self.cmd('stat', docs=[f['doc']])[f['doc']], r['stamp'])
+        self.assertEqual(self.cmd('save', doc=f['doc'], content='mine again\n', base=self.base(r)),
+                         {'conflict': True})
 
     # ---- everything else the page can send ----
 
@@ -199,6 +323,12 @@ class PageTest(unittest.TestCase):
             for key in ('path', 'paths', 'dir'):
                 self.assertNotIn(key, keys, m.group(0))
         self.assertNotIn("call('read'", self.app)
+
+    def test_a_save_carries_the_baseline(self):
+        # Without it the host can't tell that someone else changed the file.
+        saves = re.findall(r"\bcall\('save',\s*\{([^}]*)\}", self.app)
+        self.assertTrue(saves)
+        self.assertTrue(any(re.search(r'\bbase\b', s) for s in saves))
 
     def test_policy_is_strict(self):
         m = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', self.html)
