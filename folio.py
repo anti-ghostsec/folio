@@ -4,9 +4,11 @@
 GTK 4 window hosting a WebKit view; the editor UI lives in ui/.
 Usage: folio.py [FILE ...]
 """
+import hashlib
 import json
 import os
 import secrets
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -71,26 +73,98 @@ def remove_legacy_session():
             pass
 
 
-def mtime(path):
+def file_stamp(st):
+    """What a look at a file finds, as one string to compare.
+
+    The time alone misses a change whose old time was put back (touch -r,
+    cp -p, rsync), or one made in the same instant. The change time (ctime)
+    can't be set by a program, and the inode tells a replaced file apart.
+    """
+    return f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}'
+
+
+def stamp(path):
     try:
-        return os.stat(path).st_mtime_ns // 1_000_000
+        return file_stamp(os.stat(path))
     except OSError:
         return None
+
+
+def digest(data: bytes):
+    """Tells a real change from a touch (a new time, the same bytes)."""
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+class Refused(Exception):
+    """A file Folio won't read; the message follows the file's name."""
+
+
+def read_regular(path, limit=MAX_BYTES):
+    """The bytes of a regular file and the stat of the very file they came from.
+
+    One open, one read: the stamp comes from that open file, so a write that
+    lands while the file is read shows up at the next look instead of being
+    taken for the baseline. A named pipe or a device would hang the window or
+    never end, so anything but a regular file is refused before it is opened,
+    and again once it is (in case the path changed in between). Reading stops
+    at the size the file had when it was opened.
+    """
+    def check(st):
+        if stat.S_ISDIR(st.st_mode):
+            raise Refused('is a folder')
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused('is not a regular file')
+        if st.st_size > limit:
+            raise Refused(f'is too large to open (over {limit // (1024 * 1024)} MB)')
+
+    check(os.stat(path))
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        st = os.fstat(fd)
+        check(st)
+        os.set_blocking(fd, True)
+        chunks, left = [], st.st_size
+        while left > 0:
+            chunk = os.read(fd, min(left, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b''.join(chunks), st
+    finally:
+        os.close(fd)
+
+
+def changed_on_disk(path, base):
+    """True when the file no longer holds what the page last loaded or saved.
+
+    base is the page's {'stamp', 'digest'} for it. A file that is gone isn't a
+    change (saving writes it again), nor is a touch that left the bytes alone.
+    """
+    if not isinstance(base, dict):
+        return False
+    now = stamp(path)
+    if now is None or now == base.get('stamp'):
+        return False
+    try:
+        data, _ = read_regular(path)
+    except (OSError, Refused):
+        return True
+    return digest(data) != base.get('digest')
 
 
 def read_file(path):
     path = os.path.abspath(os.path.expanduser(path))
     name = os.path.basename(path)
     try:
-        if os.path.getsize(path) > MAX_BYTES:
-            return {'path': path, 'error': f'{name} is too large to open (over 50 MB)'}
-        data = Path(path).read_bytes()
+        data, st = read_regular(path)
+    except Refused as e:
+        return {'path': path, 'error': f'{name} {e}'}
     except FileNotFoundError:
         return {'path': path, 'error': f'{name} not found'}
-    except IsADirectoryError:
-        return {'path': path, 'error': f'{name} is a folder'}
     except OSError as e:
         return {'path': path, 'error': f'Could not open {name}: {e.strerror}'}
+    base = {'stamp': file_stamp(st), 'digest': digest(data)}
     if b'\0' in data[:8192]:
         return {'path': path, 'error': f'{name} looks like a binary file'}
     encoding = 'utf-8'
@@ -103,7 +177,7 @@ def read_file(path):
         text = data.decode('latin-1')
     eol = '\r\n' if '\r\n' in text else '\n'
     text = text.replace('\r\n', '\n')
-    return {'path': path, 'content': text, 'eol': eol, 'encoding': encoding, 'mtime': mtime(path)}
+    return {'path': path, 'content': text, 'eol': eol, 'encoding': encoding, **base}
 
 
 def write_file(path, content, eol='\n', encoding='utf-8'):
@@ -120,9 +194,19 @@ def write_file(path, content, eol='\n', encoding='utf-8'):
         except FileNotFoundError:
             pass
         write_atomic(path, data, mode)
-        return {'path': path, 'name': os.path.basename(path), 'mtime': mtime(path)}
     except OSError as e:
         return {'error': f'Could not save {os.path.basename(path)}: {e.strerror}'}
+    # Read it back once: if it holds what was written, that is the new
+    # baseline. If something wrote over it in between (or it can't be read),
+    # the stamp matches no file, so the next look reports the change.
+    base = {'stamp': '', 'digest': digest(data)}
+    try:
+        back, st = read_regular(path)
+        if back == data:
+            base['stamp'] = file_stamp(st)
+    except (OSError, Refused):
+        pass
+    return {'path': path, 'name': os.path.basename(path), **base}
 
 
 class Documents:
@@ -376,12 +460,16 @@ class FolioWindow(Gtk.ApplicationWindow):
     def cmd_stat(self, args, done):
         docs = args.get('docs')
         docs = docs if isinstance(docs, list) else []
-        return {d: mtime(self.docs.path(d)) for d in docs if self.docs.path(d) is not None}
+        return {d: stamp(self.docs.path(d)) for d in docs if self.docs.path(d) is not None}
 
     def cmd_save(self, args, done):
         path = self.docs.path(args.get('doc'))
         if path is None:
             return {'error': 'Could not save: that document isn\'t open'}
+        # base is what the page last loaded or saved. If the file has changed
+        # since, the page asks the user before it sends overwrite.
+        if args.get('overwrite') is not True and changed_on_disk(path, args.get('base')):
+            return {'conflict': True}
         return write_file(path, *self.text_args(args))
 
     def cmd_saveAs(self, args, done):

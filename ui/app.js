@@ -49,8 +49,8 @@ function mock(cmd, args) {
   switch (cmd) {
     case 'init': return { settings: ls('folio.settings'), files: [], home: '/home/you' };
     case 'saveSettings': try { localStorage.setItem('folio.settings', JSON.stringify(args.settings)); } catch {} return true;
-    case 'save': return { mtime: Date.now() };
-    case 'saveAs': return { doc: 'preview', path: '/home/you/' + args.name, name: args.name, mtime: Date.now() };
+    case 'save': return { stamp: String(Date.now()), digest: '' };
+    case 'saveAs': return { doc: 'preview', path: '/home/you/' + args.name, name: args.name, stamp: String(Date.now()), digest: '' };
     case 'stat': return {};
     default: return null;
   }
@@ -129,13 +129,16 @@ function modal({ title, text = '', html = null, buttons }) {
 
 /* ============================== tabs ============================== */
 
-function createTab({ doc = null, path = null, content = '', eol = '\n', encoding = 'utf-8', mtime = null, lang = null } = {}, activate = true) {
+// stamp and digest are the file as it was when this tab last loaded or saved
+// it (its baseline): a look at the disk compares with stamp, and a save sends
+// both so the host can tell whether someone else changed the file meanwhile.
+function createTab({ doc = null, path = null, content = '', eol = '\n', encoding = 'utf-8', stamp = null, digest = null, lang = null } = {}, activate = true) {
   const el = document.createElement('section');
   el.className = 'doc';
   el.hidden = true;
   el.innerHTML = `<div class="scroller"><div class="page"><div class="gutter" aria-hidden="true"></div><div class="stack"><pre class="hl" aria-hidden="true"></pre><textarea autocomplete="off" autocapitalize="off"></textarea></div><article class="mdview" hidden></article></div></div>`;
   const t = {
-    id: S.nextId++, doc, path, saved: path ? content : '', eol, encoding, mtime,
+    id: S.nextId++, doc, path, saved: path ? content : '', eol, encoding, stamp, digest,
     lang: lang || HL.detect(path), el,
     scroller: $('.scroller', el), page: $('.page', el), gutter: $('.gutter', el), pre: $('pre', el), ta: $('textarea', el),
     md: $('.mdview', el), previewing: false,
@@ -392,7 +395,7 @@ function onChange(t) {
 const autosaveTimers = new Map();
 function autosaveSoon(t) {
   clearTimeout(autosaveTimers.get(t.id));
-  autosaveTimers.set(t.id, setTimeout(() => { if (S.tabs.includes(t) && isDirty(t)) saveTab(t, false, true); }, 1200));
+  autosaveTimers.set(t.id, setTimeout(() => { if (S.tabs.includes(t) && isDirty(t)) saveTab(t, false, true, true); }, 1200));
 }
 
 // Replace [s, e) through the editing pipeline so it lands on the native undo stack.
@@ -569,7 +572,17 @@ async function openDialog() {
   if (files) files.forEach(openFileData);
 }
 
-async function saveTab(t, as = false, quiet = false) {
+// One save at a time per tab: a second one (Ctrl+S while an autosave is under
+// way) waits, so it is checked against the baseline the first one left.
+// An autosave (auto) never asks anything; it leaves the question to Ctrl+S.
+function saveTab(t, as = false, quiet = false, auto = false) {
+  const run = () => saveTabNow(t, as, quiet, auto);
+  t.saving = (t.saving || Promise.resolve()).then(run, run);
+  return t.saving;
+}
+
+async function saveTabNow(t, as, quiet, auto) {
+  if (auto && (t.diskConflict || !isDirty(t) || !S.tabs.includes(t))) return false;
   const content = t.ta.value;
   let r;
   if (!t.path || as) {
@@ -584,10 +597,33 @@ async function saveTab(t, as = false, quiet = false) {
     const detected = HL.detect(r.path);
     if (detected !== 'text' || wasText) { t.lang = detected; applyMode(t); }
   } else {
-    r = await call('save', { doc: t.doc, content, eol: t.eol, encoding: t.encoding });
+    const base = { stamp: t.stamp, digest: t.digest };
+    r = await call('save', { doc: t.doc, content, eol: t.eol, encoding: t.encoding, base });
+    if (r && r.conflict) {
+      // Someone else saved this file since we loaded or saved it.
+      if (auto) {
+        t.diskConflict = true;
+        toast(`Not saved: ${basename(t.path)} changed on disk. Press Ctrl+S to choose.`);
+        return false;
+      }
+      const choice = await modal({
+        title: `“${basename(t.path)}” changed on disk`,
+        text: 'Another program changed this file after Folio last opened or saved it. Saving now replaces those changes with yours.',
+        buttons: [
+          { label: 'Save anyway', value: 'overwrite', cls: 'danger' },
+          { label: 'Save as…', value: 'saveAs' },
+          { label: 'Cancel', value: 'cancel', cancel: true },
+        ],
+      });
+      if (choice === 'saveAs') return saveTabNow(t, true, quiet, false);
+      if (choice !== 'overwrite') return false;
+      r = await call('save', { doc: t.doc, content, eol: t.eol, encoding: t.encoding, overwrite: true });
+    }
     if (!r || r.error) { toast(r ? r.error : 'Could not save'); return false; }
   }
-  t.mtime = r.mtime;
+  t.stamp = r.stamp;
+  t.digest = r.digest;
+  t.diskConflict = false;
   t.saved = content;
   render(t);
   renderTabs();
@@ -603,13 +639,20 @@ async function checkDiskChanges() {
   const stats = await call('stat', { docs: tabs.map(t => t.doc) }) || {};
   for (const t of tabs) {
     const m = stats[t.doc];
-    if (m == null || t.mtime == null || m === t.mtime || isDirty(t)) continue;
+    // A tab with unsaved edits keeps them; its next save asks first.
+    if (m == null || t.stamp == null || m === t.stamp || isDirty(t)) continue;
     const f = await call('reload', { doc: t.doc });
     if (!f || f.error || !S.tabs.includes(t) || isDirty(t)) continue;
+    t.stamp = f.stamp;
+    t.digest = f.digest;
+    t.diskConflict = false;
+    t.eol = f.eol;
+    t.encoding = f.encoding;
+    if (t === S.active) updateStatus();
+    if (f.content === t.ta.value) continue; // touched, not changed
     const sel = [t.ta.selectionStart, t.ta.selectionEnd], top = t.scroller.scrollTop;
     t.ta.value = f.content;
     t.saved = f.content;
-    t.mtime = f.mtime;
     t.ta.setSelectionRange(...sel);
     render(t);
     t.scroller.scrollTop = top;
@@ -984,7 +1027,7 @@ function bindChrome() {
   $('#tabbar').addEventListener('dblclick', e => { if (e.target.classList.contains('spacer')) createTab(); });
   window.addEventListener('focus', checkDiskChanges);
   window.addEventListener('blur', () => {
-    if (S.settings.autosave) S.tabs.filter(t => t.path && isDirty(t)).forEach(t => saveTab(t, false, true));
+    if (S.settings.autosave) S.tabs.filter(t => t.path && isDirty(t)).forEach(t => saveTab(t, false, true, true));
     });
 
   // Files dropped from the file manager are opened by the host, which takes
