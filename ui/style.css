@@ -196,8 +196,12 @@ mark.cur { background: var(--mark-cur); box-shadow: 0 0 0 1px var(--mark-cur); }
 #status {
   display: flex; align-items: center; gap: 16px; padding: 0 14px; height: 30px; flex: none;
   color: var(--muted); font-size: 12px; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums;
-  transition: opacity .4s ease;
+  transition: opacity .4s ease; white-space: nowrap;
 }
+#status > * { flex: none; }
+/* In a narrow window the word count gives way, not the rest. */
+#stWords { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#status .spacer { flex: 1 0 0; }
 .status-btn { padding: 2px 8px; margin-left: -8px; border-radius: 6px; color: var(--muted); font-size: 12px; }
 .status-btn:hover { background: var(--bg-3); color: var(--fg); }
 #stSaved.unsaved { color: var(--accent); }

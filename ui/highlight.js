@@ -289,10 +289,10 @@ const HL = (() => {
 
   const escHtml = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-  // Render tokens to HTML, overlaying search matches ([[start, end], ...], sorted) as <mark>.
   // The document as HTML, one string for each line (its line break included),
   // so that a change only has to redraw the lines it touched. A token that
   // runs over several lines is closed at the end of each and opened again.
+  // Search matches ([[start, end], ...], sorted) are laid over it as <mark>.
   function renderLines(tokens, matches, cur) {
     const lines = [];
     let line = '';
