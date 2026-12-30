@@ -290,14 +290,25 @@ const HL = (() => {
   const escHtml = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
   // Render tokens to HTML, overlaying search matches ([[start, end], ...], sorted) as <mark>.
-  function render(tokens, matches, cur) {
-    let html = '';
-    if (!matches || !matches.length) {
-      for (const [c, t] of tokens) html += c ? `<span class="t${c}">${escHtml(t)}</span>` : escHtml(t);
-      return html;
-    }
+  // The document as HTML, one string for each line (its line break included),
+  // so that a change only has to redraw the lines it touched. A token that
+  // runs over several lines is closed at the end of each and opened again.
+  function renderLines(tokens, matches, cur) {
+    const lines = [];
+    let line = '';
+    const add = (c, t, mark) => {
+      for (let i = 0; i < t.length;) {
+        const nl = t.indexOf('\n', i), end = nl < 0 ? t.length : nl + 1;
+        const piece = escHtml(t.slice(i, end));
+        const span = c ? `<span class="t${c}">${piece}</span>` : piece;
+        line += mark ? `<mark${mark === 2 ? ' class="cur"' : ''}>${span}</mark>` : span;
+        if (nl >= 0) { lines.push(line); line = ''; }
+        i = end;
+      }
+    };
     let pos = 0, mi = 0;
     for (const [c, t] of tokens) {
+      if (!matches || !matches.length) { add(c, t, 0); continue; }
       let i = 0;
       while (i < t.length) {
         while (mi < matches.length && matches[mi][1] <= pos + i) mi++;
@@ -307,17 +318,16 @@ const HL = (() => {
           if (m[0] <= pos + i) { inMatch = true; end = Math.min(t.length, m[1] - pos); }
           else end = Math.min(t.length, m[0] - pos);
         }
-        const piece = escHtml(t.slice(i, end));
-        const span = c ? `<span class="t${c}">${piece}</span>` : piece;
-        html += inMatch ? `<mark${mi === cur ? ' class="cur"' : ''}>${span}</mark>` : span;
+        add(c, t.slice(i, end), inMatch ? (mi === cur ? 2 : 1) : 0);
         i = end;
       }
       pos += t.length;
     }
-    return html;
+    lines.push(line);
+    return lines;
   }
 
   const isCode = id => !!LANGS[id] && !LANGS[id].prose;
 
-  return { LANGS, detect, tokenize, render, isCode };
+  return { LANGS, detect, tokenize, renderLines, escHtml, isCode };
 })();

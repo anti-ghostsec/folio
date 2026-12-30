@@ -12,8 +12,8 @@ const DEFAULTS = {
 const BIG = 400000;   // characters; above this we skip syntax colouring
 // Above this, a keystroke shows the text at once without colours and the
 // colours follow once typing pauses: colouring the whole document on every
-// key (and laying it out again) is what made long documents lag.
-const QUICK = 30000;
+// key is what made long documents lag.
+const QUICK = 60000;
 const COLOUR_AFTER = 250; // ms of no typing
 
 const S = { tabs: [], active: null, settings: { ...DEFAULTS }, nextId: 1, home: '' };
@@ -276,23 +276,80 @@ function updatePreviewBtn() {
   b.classList.toggle('on', !!t && t.previewing);
 }
 
+// The visible text is one block for each line, and only the lines that
+// differ from what's shown are drawn again: most keys change one line.
+function showLines(t, texts, htmls) {
+  const old = t.htmls || [], pre = t.pre;
+  if (!t.htmls) pre.textContent = '';
+  const most = Math.min(old.length, htmls.length);
+  let head = 0, tail = 0;
+  while (head < most && old[head] === htmls[head]) head++;
+  while (tail < most - head && old[old.length - 1 - tail] === htmls[htmls.length - 1 - tail]) tail++;
+  const gone = old.length - tail - head, fresh = htmls.length - tail - head;
+  if (gone === fresh) {
+    let row = pre.children[head];
+    for (let i = head; i < head + fresh; i++, row = row.nextSibling) {
+      if (old[i] !== htmls[i]) row.innerHTML = htmls[i];
+    }
+  } else {
+    const after = pre.children[head + gone] || null;
+    if (gone) {
+      const range = document.createRange();
+      range.setStartBefore(pre.children[head]);
+      range.setEndAfter(pre.children[head + gone - 1]);
+      range.deleteContents();
+    }
+    if (fresh) {
+      const made = document.createElement('template');
+      made.innerHTML = htmls.slice(head, head + fresh).map(h => `<div>${h}</div>`).join('');
+      pre.insertBefore(made.content, after);
+    }
+  }
+  t.texts = texts;
+  t.htmls = htmls;
+}
+
+// The text's lines, each with its line break, and a space after the last so
+// that an empty one still has its height.
+function splitLines(text) {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length - 1; i++) lines[i] += '\n';
+  lines[lines.length - 1] += ' ';
+  return lines;
+}
+
+// The changed lines without colours, and the rest with the ones they had.
+function plainLines(t, texts) {
+  const old = t.texts || [], most = Math.min(old.length, texts.length);
+  let head = 0, tail = 0;
+  while (head < most && old[head] === texts[head]) head++;
+  while (tail < most - head && old[old.length - 1 - tail] === texts[texts.length - 1 - tail]) tail++;
+  return [...(t.htmls || []).slice(0, head),
+    ...texts.slice(head, texts.length - tail).map(HL.escHtml),
+    ...(t.htmls || []).slice(old.length - tail)];
+}
+
 function render(t, plain = false) {
   const text = t.ta.value;
   const f = F.open && S.active === t;
   clearTimeout(t.colourTimer);
+  const texts = splitLines(text);
+  let htmls;
   if (plain) {
-    // The same text, so the same layout: the caret and selection stay put.
-    t.pre.textContent = text + ' ';
+    htmls = plainLines(t, texts);
   } else {
     try {
       const tokens = text.length > BIG ? [['', text]] : HL.tokenize(text, t.lang);
-      t.pre.innerHTML = HL.render(tokens, f ? F.matches : null, f ? F.cur : -1) + ' ';
+      htmls = HL.renderLines(tokens, f ? F.matches : null, f ? F.cur : -1);
+      htmls[htmls.length - 1] += ' ';
+      if (htmls.length !== texts.length) throw new Error('the colours lost a line');
     } catch (err) {
       // The textarea text is transparent, so never leave the visible layer blank.
-      t.pre.textContent = text + ' ';
+      htmls = texts.map(HL.escHtml);
       reportError(err);
     }
   }
+  showLines(t, texts, htmls);
   if (t.el.classList.contains('numbers')) {
     let n = 1;
     for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) n++;
@@ -309,7 +366,10 @@ function render(t, plain = false) {
 
 // Pixel rect of the character at `offset`, measured from the highlight layer (same layout as the textarea).
 function charRect(t, offset) {
-  const walker = document.createTreeWalker(t.pre, NodeFilter.SHOW_TEXT);
+  let line = 0;
+  while (line < t.texts.length - 1 && offset >= t.texts[line].length) offset -= t.texts[line++].length;
+  const row = t.pre.children[line];
+  const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
   let n, acc = 0;
   while ((n = walker.nextNode())) {
     const len = n.nodeValue.length;
@@ -317,8 +377,7 @@ function charRect(t, offset) {
       const r = document.createRange();
       r.setStart(n, offset - acc);
       r.setEnd(n, offset - acc + 1);
-      const rects = r.getClientRects();
-      return rects.length ? rects[rects.length > 1 && n.nodeValue[offset - acc] === '\n' ? 0 : 0] : r.getBoundingClientRect();
+      return r.getClientRects()[0] || r.getBoundingClientRect();
     }
     acc += len;
   }
